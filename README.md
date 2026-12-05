@@ -1,9 +1,19 @@
+<div align="center">
+
 # Unfiddle
 
-A Burp Suite extension that **imports saved HTTP capture files into a Proxy-style
-viewer tab** inside Burp.
+![Java](https://img.shields.io/badge/Java-17-blue)
+![Burp Montoya](https://img.shields.io/badge/Burp%20Montoya-2026.7-orange)
+![Version](https://img.shields.io/badge/version-1.0-brightgreen)
 
-Supported formats:
+A Burp Suite Montoya extension that **imports saved HTTP capture files into a
+Burp Proxy-style viewer tab** — Fiddler SAZ, HAR and mitmproxy flows.
+
+</div>
+
+![Unfiddle](docs/screenshot.png)
+
+## Supported formats
 
 | Format | Extensions | Source |
 |---|---|---|
