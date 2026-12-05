@@ -1,0 +1,15 @@
+# Gradle
+.gradle/
+build/
+
+# Build output
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store

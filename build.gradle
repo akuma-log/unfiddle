@@ -1,0 +1,28 @@
+plugins {
+    id 'java'
+}
+
+group = 'com.unfiddle'
+version = '1.0'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // The Montoya API is provided by Burp Suite at runtime, so it is compiled
+    // against but never bundled into the extension jar.
+    compileOnly 'net.portswigger.burp.extensions:montoya-api:2026.7'
+}
+
+// Build Java 17 bytecode so the extension runs on any Burp JRE (17+).
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+// Produce "Unfiddle.jar" (no version suffix) for easy loading in Burp.
+tasks.named('jar') {
+    archiveBaseName = 'Unfiddle'
+    archiveVersion = ''
+}
