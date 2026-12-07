@@ -5,9 +5,14 @@
 ![Java](https://img.shields.io/badge/Java-17-blue)
 ![Burp Montoya](https://img.shields.io/badge/Burp%20Montoya-2026.7-orange)
 ![Version](https://img.shields.io/badge/version-1.0-brightgreen)
+[![BApp Store](https://img.shields.io/badge/BApp%20Store-under%20review-yellow)](https://github.com/PortSwigger/extension-portal/issues/627)
 
 A Burp Suite Montoya extension that **imports saved HTTP capture files into a
 Burp Proxy-style viewer tab** — Fiddler SAZ, HAR and mitmproxy flows.
+
+> 🛠️ This extension is currently under review for the Burp **BApp Store** —
+> track its progress at
+> [PortSwigger/extension-portal#627](https://github.com/PortSwigger/extension-portal/issues/627).
 
 </div>
 
