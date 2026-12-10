@@ -13,6 +13,7 @@ import burp.api.montoya.ui.editor.EditorOptions;
 import burp.api.montoya.ui.editor.HttpRequestEditor;
 import burp.api.montoya.ui.editor.HttpResponseEditor;
 
+import javax.swing.BorderFactory;
 import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JFileChooser;
@@ -25,13 +26,18 @@ import javax.swing.JPopupMenu;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTable;
+import javax.swing.JTextField;
 import javax.swing.JTree;
 import javax.swing.ListSelectionModel;
+import javax.swing.RowFilter;
 import javax.swing.SwingUtilities;
 import javax.swing.TransferHandler;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.TableCellRenderer;
+import javax.swing.table.TableRowSorter;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
@@ -39,7 +45,9 @@ import javax.swing.tree.TreeSelectionModel;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Cursor;
 import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Dimension;
 import java.awt.Toolkit;
@@ -73,13 +81,15 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Unfiddle - open Fiddler SAZ (Session Archive Zip) files and browse their
- * sessions in a Burp Proxy-style viewer: a list of opened files on the left,
- * a session table top-right, and Burp request/response editors below.
+ * Unfiddle, SAZ/HAR/mitmproxy Traffic Importer - open Fiddler SAZ (Session Archive Zip),
+ * HAR and mitmproxy flow files and browse their sessions in a Burp Proxy-style
+ * viewer: a list of opened files on the left, a session table top-right, and
+ * Burp request/response editors below.
  */
 public class UnfiddleExtension implements BurpExtension {
 
-    private static final String VERSION = "1.0";
+    private static final String NAME = "Unfiddle, SAZ/HAR/mitmproxy Traffic Importer";
+    private static final String VERSION = "1.0.0";
     private static final Pattern RAW_ENTRY =
             Pattern.compile("(?:^|/)raw/(.+)_([cs])\\.txt$", Pattern.CASE_INSENSITIVE);
     private static final Pattern ABSOLUTE_URI =
@@ -96,6 +106,8 @@ public class UnfiddleExtension implements BurpExtension {
     private HttpResponseEditor responseEditor;
     private JLabel status;
     private LoadedFile currentFile; // file whose sessions are shown in the table
+    private TableRowSorter<SessionTableModel> sorter;
+    private boolean filesAscending = true; // file-list sort direction (A->Z when true)
 
     // Background workers for file parsing and replay. Owned here so the extension
     // can shut them down cleanly when Burp unloads it (BApp Store requirement).
@@ -111,16 +123,16 @@ public class UnfiddleExtension implements BurpExtension {
     @Override
     public void initialize(MontoyaApi api) {
         this.api = api;
-        api.extension().setName("Unfiddle (SAZ / HAR / mitmproxy viewer)");
+        api.extension().setName(NAME);
         api.userInterface().registerSuiteTab("Unfiddle", buildUi());
         api.extension().registerUnloadingHandler(new ExtensionUnloadingHandler() {
             @Override
             public void extensionUnloaded() {
                 workers.shutdownNow();
-                api.logging().logToOutput("Unfiddle v" + VERSION + " unloaded.");
+                api.logging().logToOutput(NAME + " v" + VERSION + " unloaded.");
             }
         });
-        api.logging().logToOutput("Unfiddle v" + VERSION + " loaded.");
+        api.logging().logToOutput(NAME + " v" + VERSION + " loaded.");
     }
 
     // --------------------------------------------------------------- UI
@@ -128,17 +140,38 @@ public class UnfiddleExtension implements BurpExtension {
         JPanel panel = new JPanel(new BorderLayout());
 
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
-        JButton open = new JButton("Open file ...");
+        JButton open = new JButton("OpenFile");
         open.addActionListener(e -> chooseAndOpen());
-        JButton close = new JButton("Close file");
+        JButton close = new JButton("CloseFile");
         close.addActionListener(e -> closeSelectedFile());
-        JButton toSiteMap = new JButton("Add to Site Map");
+        JButton clearAll = new JButton("ClearAll");
+        clearAll.setToolTipText("Close all open files");
+        clearAll.addActionListener(e -> clearAllFiles());
+        JButton toSiteMap = new JButton("AddToSiteMap");
         toSiteMap.setToolTipText("Add every session in the selected file to Burp's Target site map");
         toSiteMap.addActionListener(e -> addCurrentFileToSiteMap());
+        JTextField searchField = new JTextField(18);
+        searchField.setToolTipText("Filter sessions by host, URL, method, MIME, title, cookies or extension");
+        // FlatLaf (Burp's theme): placeholder hint + a built-in clear (X) button inside the field.
+        searchField.putClientProperty("JTextField.placeholderText", "Search");
+        searchField.putClientProperty("JTextField.showClearButton", Boolean.TRUE);
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) {
+                applySearch(searchField.getText());
+            }
+            @Override public void removeUpdate(DocumentEvent e) {
+                applySearch(searchField.getText());
+            }
+            @Override public void changedUpdate(DocumentEvent e) {
+                applySearch(searchField.getText());
+            }
+        });
         status = new JLabel("No file loaded.");
         bar.add(open);
         bar.add(close);
+        bar.add(clearAll);
         bar.add(toSiteMap);
+        bar.add(searchField);
         bar.add(status);
         panel.add(bar, BorderLayout.NORTH);
 
@@ -153,6 +186,27 @@ public class UnfiddleExtension implements BurpExtension {
         fileTree.setRowHeight(18); // compact rows for the SAZ file list
         JScrollPane treeScroll = new JScrollPane(fileTree);
         treeScroll.setPreferredSize(new Dimension(170, 100));
+
+        // clickable header above the file list: toggles A->Z / Z->A sorting
+        JLabel filesHeader = new JLabel(filesHeaderText());
+        filesHeader.setOpaque(true);
+        filesHeader.setFont(filesHeader.getFont().deriveFont(Font.BOLD));
+        filesHeader.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, Color.GRAY),
+                BorderFactory.createEmptyBorder(3, 5, 3, 5)));
+        filesHeader.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        filesHeader.setToolTipText("Click to sort files A→Z / Z→A");
+        filesHeader.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                filesAscending = !filesAscending;
+                filesHeader.setText(filesHeaderText());
+                sortFileNodes();
+            }
+        });
+        JPanel leftPanel = new JPanel(new BorderLayout());
+        leftPanel.add(filesHeader, BorderLayout.NORTH);
+        leftPanel.add(treeScroll, BorderLayout.CENTER);
 
         // top-right: session table (rows paint their highlight colour, Burp-style)
         tableModel = new SessionTableModel();
@@ -176,7 +230,11 @@ public class UnfiddleExtension implements BurpExtension {
             }
         };
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        table.setAutoCreateRowSorter(true);
+        sorter = new TableRowSorter<>(tableModel);
+        // Sort the "#" column numerically (and by replay suffix), not as text.
+        java.util.Comparator<String> idComparator = UnfiddleExtension::compareSessionId;
+        sorter.setComparator(0, idComparator);
+        table.setRowSorter(sorter);
         // Proxy-history look: no grid lines, stripes do the row separation.
         table.setShowGrid(false);
         table.setIntercellSpacing(new Dimension(0, 0));
@@ -206,7 +264,7 @@ public class UnfiddleExtension implements BurpExtension {
         JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableScroll, editors);
         rightSplit.setResizeWeight(0.5);
 
-        JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, treeScroll, rightSplit);
+        JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftPanel, rightSplit);
         mainSplit.setResizeWeight(0.12);
         mainSplit.setDividerLocation(170);
 
@@ -245,7 +303,7 @@ public class UnfiddleExtension implements BurpExtension {
         workers.execute(() -> loadFile(file));
     }
 
-    /** Accept dropped SAZ / HAR / mitmproxy files (drag-and-drop onto the Unfiddle tab). */
+    /** Accept dropped SAZ / HAR / mitmproxy files (drag-and-drop onto the tab). */
     private final TransferHandler fileDropHandler = new TransferHandler() {
         @Override
         public boolean canImport(TransferSupport support) {
@@ -300,14 +358,66 @@ public class UnfiddleExtension implements BurpExtension {
             s.source = lf.name;
         }
         SwingUtilities.invokeLater(() -> {
-            DefaultMutableTreeNode node = new DefaultMutableTreeNode(lf);
-            treeModel.insertNodeInto(node, treeRoot, treeRoot.getChildCount());
-            TreePath path = new TreePath(node.getPath());
-            fileTree.scrollPathToVisible(path);
-            fileTree.setSelectionPath(path);
+            treeRoot.add(new DefaultMutableTreeNode(lf));
+            sortFileNodes();
+            selectFileNode(lf);
             setStatus(lf.name + ": " + lf.sessions.size() + " sessions ("
                     + lf.skipped + " skipped)");
         });
+    }
+
+    /** Header text showing the current file-list sort direction. */
+    private String filesHeaderText() {
+        return filesAscending ? " Files  ▲ A–Z" : " Files  ▼ Z–A";
+    }
+
+    /** Sort the file nodes by name (A->Z or Z->A), keeping the current selection. */
+    private void sortFileNodes() {
+        int n = treeRoot.getChildCount();
+        if (n == 0) {
+            return;
+        }
+        List<DefaultMutableTreeNode> nodes = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            nodes.add((DefaultMutableTreeNode) treeRoot.getChildAt(i));
+        }
+        nodes.sort((a, b) -> {
+            int cmp = fileNameOf(a).compareToIgnoreCase(fileNameOf(b));
+            return filesAscending ? cmp : -cmp;
+        });
+        Object selected = selectedUserObject();
+        treeRoot.removeAllChildren();
+        for (DefaultMutableTreeNode node : nodes) {
+            treeRoot.add(node);
+        }
+        treeModel.reload();
+        if (selected != null) {
+            selectFileNode(selected);
+        }
+    }
+
+    private static String fileNameOf(DefaultMutableTreeNode node) {
+        Object o = node.getUserObject();
+        return (o instanceof LoadedFile) ? ((LoadedFile) o).name : String.valueOf(o);
+    }
+
+    private Object selectedUserObject() {
+        TreePath p = fileTree.getSelectionPath();
+        return (p == null) ? null
+                : ((DefaultMutableTreeNode) p.getLastPathComponent()).getUserObject();
+    }
+
+    /** Select the tree node whose file is {@code userObject} and scroll it into view. */
+    private void selectFileNode(Object userObject) {
+        for (int i = 0; i < treeRoot.getChildCount(); i++) {
+            DefaultMutableTreeNode node = (DefaultMutableTreeNode) treeRoot.getChildAt(i);
+            if (node.getUserObject() == userObject) {
+                TreePath p = new TreePath(node.getPath());
+                fileTree.setSelectionPath(p);
+                fileTree.scrollPathToVisible(p);
+                return;
+            }
+        }
     }
 
     private void closeSelectedFile() {
@@ -320,38 +430,143 @@ public class UnfiddleExtension implements BurpExtension {
             return;
         }
         Object obj = node.getUserObject();
-        if (obj instanceof LoadedFile) {
+        if (obj instanceof LoadedFile && ((LoadedFile) obj).dirty) {
             LoadedFile lf = (LoadedFile) obj;
-            if (lf.dirty) {
-                int choice = JOptionPane.showConfirmDialog(suiteFrame(),
-                        "You added replay log(s) to \"" + lf.name + "\".\n"
-                                + "Save them as a new .saz file before closing?",
-                        "Unfiddle - save replays?",
-                        JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
-                if (choice == JOptionPane.CANCEL_OPTION || choice == JOptionPane.CLOSED_OPTION) {
-                    return; // keep the file open
-                }
-                if (choice == JOptionPane.YES_OPTION) {
+            int choice = JOptionPane.showConfirmDialog(suiteFrame(),
+                    "You added replay log(s) to \"" + lf.name + "\".\n"
+                            + "Save them as a new .saz file before closing?",
+                    "Traffic Importer - save replays?",
+                    JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+            if (choice == JOptionPane.CANCEL_OPTION || choice == JOptionPane.CLOSED_OPTION) {
+                return; // keep the file open
+            }
+            if (choice == JOptionPane.YES_OPTION) {
+                // Zip + write off the EDT so a large archive doesn't freeze Burp's UI.
+                final int count = lf.sessions.size();
+                setStatus("Saving " + lf.name + " ...");
+                workers.execute(() -> {
                     try {
                         File out = saveAsNewSaz(lf);
-                        setStatus("Saved " + out.getName() + " (" + lf.sessions.size() + " sessions).");
+                        SwingUtilities.invokeLater(() -> {
+                            setStatus("Saved " + out.getName() + " (" + count + " sessions).");
+                            removeFileNode(node);
+                        });
                     } catch (Exception ex) {
                         logError("save failed", ex);
-                        JOptionPane.showMessageDialog(suiteFrame(),
-                                "Save failed: " + ex.getMessage(),
-                                "Unfiddle", JOptionPane.ERROR_MESSAGE);
-                        return; // don't lose the data on a failed save
+                        SwingUtilities.invokeLater(() -> {
+                            JOptionPane.showMessageDialog(suiteFrame(),
+                                    "Save failed: " + ex.getMessage(),
+                                    "Traffic Importer", JOptionPane.ERROR_MESSAGE);
+                            setStatus("Save failed: " + ex.getMessage());
+                        });
+                        // keep the file open on a failed save
                     }
-                }
+                });
+                return; // the worker removes the node once the save completes
             }
         }
+        // Not dirty, or user chose "No": close immediately.
+        removeFileNode(node);
+        setStatus("  No file selected.");
+    }
+
+    /** Remove a file node from the tree and clear the table/editors (EDT only). */
+    private void removeFileNode(DefaultMutableTreeNode node) {
         treeModel.removeNodeFromParent(node);
         currentFile = null;
         tableModel.setSessions(new ArrayList<>());
         clearEditors();
-        if (!(obj instanceof LoadedFile) || !((LoadedFile) obj).dirty) {
-            setStatus("  No file selected.");
+    }
+
+    /** Close every open file, offering once to save any with unsaved replay logs. */
+    private void clearAllFiles() {
+        if (treeRoot.getChildCount() == 0) {
+            setStatus("No files to clear.");
+            return;
         }
+        List<LoadedFile> dirty = new ArrayList<>();
+        for (int i = 0; i < treeRoot.getChildCount(); i++) {
+            Object o = ((DefaultMutableTreeNode) treeRoot.getChildAt(i)).getUserObject();
+            if (o instanceof LoadedFile && ((LoadedFile) o).dirty) {
+                dirty.add((LoadedFile) o);
+            }
+        }
+        if (!dirty.isEmpty()) {
+            int choice = JOptionPane.showConfirmDialog(suiteFrame(),
+                    dirty.size() + " file(s) have unsaved replay log(s).\n"
+                            + "Save them as new .saz files before closing all?",
+                    "Traffic Importer - save replays?",
+                    JOptionPane.YES_NO_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+            if (choice == JOptionPane.CANCEL_OPTION || choice == JOptionPane.CLOSED_OPTION) {
+                return; // keep everything open
+            }
+            if (choice == JOptionPane.YES_OPTION) {
+                final List<LoadedFile> toSave = new ArrayList<>(dirty);
+                setStatus("Saving " + toSave.size() + " file(s) ...");
+                workers.execute(() -> {
+                    int saved = 0;
+                    List<String> failed = new ArrayList<>();
+                    for (LoadedFile lf : toSave) {
+                        try {
+                            saveAsNewSaz(lf);
+                            saved++;
+                        } catch (Exception ex) {
+                            logError("save failed for " + lf.name, ex);
+                            failed.add(lf.name);
+                        }
+                    }
+                    final int savedCount = saved;
+                    SwingUtilities.invokeLater(() -> {
+                        if (failed.isEmpty()) {
+                            removeAllFileNodes();
+                            setStatus("Saved " + savedCount + " file(s) and closed all.");
+                        } else {
+                            JOptionPane.showMessageDialog(suiteFrame(),
+                                    "Could not save: " + String.join(", ", failed)
+                                            + "\nNo files were closed.",
+                                    "Traffic Importer", JOptionPane.ERROR_MESSAGE);
+                            setStatus("Clear all aborted: " + failed.size() + " save(s) failed.");
+                        }
+                    });
+                });
+                return; // the worker clears the tree once saving completes
+            }
+        }
+        removeAllFileNodes();
+        setStatus("Closed all files.");
+    }
+
+    /** Remove every file node and clear the table/editors (EDT only). */
+    private void removeAllFileNodes() {
+        treeRoot.removeAllChildren();
+        treeModel.reload();
+        currentFile = null;
+        tableModel.setSessions(new ArrayList<>());
+        clearEditors();
+    }
+
+    /** Live search: show only sessions whose text columns contain the term (case-insensitive). */
+    private void applySearch(String term) {
+        if (sorter == null) {
+            return;
+        }
+        final String q = (term == null) ? "" : term.trim().toLowerCase();
+        if (q.isEmpty()) {
+            sorter.setRowFilter(null);
+            return;
+        }
+        sorter.setRowFilter(new RowFilter<SessionTableModel, Integer>() {
+            @Override
+            public boolean include(Entry<? extends SessionTableModel, ? extends Integer> entry) {
+                Session s = tableModel.getSession(entry.getIdentifier());
+                if (s == null) {
+                    return true;
+                }
+                String hay = (s.host + " " + s.method + " " + s.url + " " + s.mime + " "
+                        + s.title + " " + s.cookies + " " + s.ext).toLowerCase();
+                return hay.contains(q);
+            }
+        });
     }
 
     private void onFileSelected() {
@@ -565,7 +780,7 @@ public class UnfiddleExtension implements BurpExtension {
 
     /** Repeater/tab label: source filename (with extension) + session id. */
     private static String tabLabel(Session s) {
-        String base = (s.source == null || s.source.isEmpty()) ? "Unfiddle" : s.source;
+        String base = (s.source == null || s.source.isEmpty()) ? "Capture" : s.source;
         return base + " #" + s.id;
     }
 
@@ -604,9 +819,12 @@ public class UnfiddleExtension implements BurpExtension {
                         if (targetFile == currentFile) {
                             int modelRow = tableModel.getRowCount() - 1;
                             tableModel.rowInserted(modelRow);
+                            // -1 when an active search filter hides the new replay row.
                             int viewRow = table.convertRowIndexToView(modelRow);
-                            table.setRowSelectionInterval(viewRow, viewRow);
-                            table.scrollRectToVisible(table.getCellRect(viewRow, 0, true));
+                            if (viewRow >= 0) {
+                                table.setRowSelectionInterval(viewRow, viewRow);
+                                table.scrollRectToVisible(table.getCellRect(viewRow, 0, true));
+                            }
                         }
                     } else {
                         requestEditor.setRequest(rr.request());
@@ -715,7 +933,7 @@ public class UnfiddleExtension implements BurpExtension {
 
     private void setStatus(String msg) {
         SwingUtilities.invokeLater(() -> status.setText("  " + msg));
-        api.logging().logToOutput("Unfiddle: " + msg);
+        api.logging().logToOutput("Traffic Importer: " + msg);
     }
 
     /** The main Burp window, used as the parent for dialogs and file choosers. */
@@ -727,7 +945,7 @@ public class UnfiddleExtension implements BurpExtension {
     private void logError(String context, Throwable t) {
         StringWriter sw = new StringWriter();
         t.printStackTrace(new PrintWriter(sw));
-        api.logging().logToError("Unfiddle: " + context + "\n" + sw);
+        api.logging().logToError("Traffic Importer: " + context + "\n" + sw);
     }
 
     // ----------------------------------------------------------- SAZ load
@@ -763,7 +981,7 @@ public class UnfiddleExtension implements BurpExtension {
                     sessions.add(buildSession(id, p.host, p.port, p.secure, p.request, respBytes));
                 } catch (Exception ex) {
                     skipped++;
-                    api.logging().logToError("Unfiddle: session #" + id + " skipped: " + ex.getMessage());
+                    api.logging().logToError("Traffic Importer: session #" + id + " skipped: " + ex.getMessage());
                 }
             }
         }
@@ -1263,22 +1481,39 @@ public class UnfiddleExtension implements BurpExtension {
         if (na != nb) {
             return Long.compare(na, nb);
         }
+        // Same base id: order the original before its replays, then by replay number.
+        long ra = replayNumber(a);
+        long rb = replayNumber(b);
+        if (ra != rb) {
+            return Long.compare(ra, rb);
+        }
         return a.compareTo(b);
     }
 
+    /** Leading integer of an id ("42" -> 42, "42-R3" -> 42); MAX_VALUE if none. */
     private static long numeric(String s) {
-        StringBuilder digits = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c >= '0' && c <= '9') {
-                digits.append(c);
-            }
+        int i = 0;
+        while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+            i++;
         }
-        if (digits.length() == 0) {
+        if (i == 0) {
             return Long.MAX_VALUE;
         }
         try {
-            return Long.parseLong(digits.toString());
+            return Long.parseLong(s.substring(0, i));
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** Replay suffix number ("42-R3" -> 3); -1 for an original (no "-R"). */
+    private static long replayNumber(String s) {
+        int idx = s.indexOf("-R");
+        if (idx < 0) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(s.substring(idx + 2));
         } catch (NumberFormatException e) {
             return Long.MAX_VALUE;
         }
@@ -1370,7 +1605,7 @@ public class UnfiddleExtension implements BurpExtension {
                     sessions.add(harEntryToSession(id, entryO));
                 } catch (Exception ex) {
                     skipped++;
-                    api.logging().logToError("Unfiddle: HAR entry #" + id + " skipped: " + ex.getMessage());
+                    api.logging().logToError("Traffic Importer: HAR entry #" + id + " skipped: " + ex.getMessage());
                 }
             }
         }
@@ -1580,7 +1815,7 @@ public class UnfiddleExtension implements BurpExtension {
             try {
                 flow = Tnet.parse(raw, pos);
             } catch (Exception ex) {
-                api.logging().logToError("Unfiddle: mitmproxy stream ended at flow #" + id + ": " + ex.getMessage());
+                api.logging().logToError("Traffic Importer: mitmproxy stream ended at flow #" + id + ": " + ex.getMessage());
                 break;
             }
             try {
@@ -1592,7 +1827,7 @@ public class UnfiddleExtension implements BurpExtension {
                 }
             } catch (Exception ex) {
                 skipped++;
-                api.logging().logToError("Unfiddle: mitmproxy flow #" + id + " skipped: " + ex.getMessage());
+                api.logging().logToError("Traffic Importer: mitmproxy flow #" + id + " skipped: " + ex.getMessage());
             }
         }
         if (sessions.isEmpty() && skipped == 0) {
